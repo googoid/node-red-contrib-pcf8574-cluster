@@ -8,18 +8,58 @@ const POLL_RETRY_DELAY = 5; // ms
 const pool = new Map();
 
 /**
+ * An I2C bus that does one transfer at a time, in the order of the calls.
+ * i2c-bus runs them on a thread pool, which does not guarantee the order; all
+ * pins of an expander are one byte, so a late old byte would undo a change.
+ */
+class OrderedBus {
+  constructor(number) {
+    this._bus = i2c.openSync(number);
+    this._last = Promise.resolve();
+  }
+
+  _run(method, args, callback) {
+    this._last = this._last.then(
+      () =>
+        new Promise(resolve => {
+          this._bus[method](...args, (...result) => {
+            resolve();
+            callback(...result);
+          });
+        })
+    );
+  }
+
+  sendByteSync(address, byte) {
+    this._bus.sendByteSync(address, byte);
+  }
+
+  sendByte(address, byte, callback) {
+    this._run('sendByte', [address, byte], callback);
+  }
+
+  receiveByte(address, callback) {
+    this._run('receiveByte', [address], callback);
+  }
+
+  /** Close after the transfers that are already waiting. */
+  close() {
+    this._last = this._last.then(() => this._bus.closeSync());
+
+    return this._last;
+  }
+}
+
+/**
  * One cluster of expanders, shared by all nodes that use the same
- * configuration node.
- *
- * All pins of an expander are written as one byte, so writes must reach the
- * bus in the order they were made: i2c-bus runs them on a thread pool, which
- * does not guarantee that. `_enqueue` does.
+ * configuration node. A pin change is visible in getPinValue() at once, before
+ * the transfer: flows read a pin and write the inverted value.
  */
 class SharedCluster {
   constructor(config) {
     this._users = 0;
-    this._queue = Promise.resolve();
-    this._bus = i2c.openSync(1);
+    this._inputs = Promise.resolve();
+    this._bus = new OrderedBus(1);
 
     try {
       this._cluster = new PCF8574Cluster(
@@ -27,6 +67,9 @@ class SharedCluster {
         config.addresses,
         config.initialStates
       );
+
+      // Every cluster-in node adds a listener
+      this._cluster.setMaxListeners(0);
 
       (config.interrupts || []).forEach(({ index, pin }) =>
         this._cluster.enableInterrupt(index, pin)
@@ -37,15 +80,9 @@ class SharedCluster {
     }
   }
 
-  _enqueue(operation) {
-    const result = this._queue.then(operation);
-    this._queue = result.catch(() => {});
-
-    return result;
-  }
-
   inputPin(pin, inverted) {
-    return this._enqueue(async () => {
+    // One at a time: a poll is refused while another one runs
+    const result = this._inputs.then(async () => {
       for (let attempt = 1; ; attempt++) {
         try {
           return await this._cluster.inputPin(pin, inverted);
@@ -59,17 +96,18 @@ class SharedCluster {
         }
       }
     });
+    this._inputs = result.catch(() => {});
+
+    return result;
   }
 
-  outputPin(pin, inverted, initialValue) {
-    return this._enqueue(() =>
-      this._cluster.outputPin(pin, inverted, initialValue)
-    );
+  async outputPin(pin, inverted, initialValue) {
+    return this._cluster.outputPin(pin, inverted, initialValue);
   }
 
   /** Without a value the pin is toggled. */
-  setPin(pin, value) {
-    return this._enqueue(() => this._cluster.setPin(pin, value));
+  async setPin(pin, value) {
+    return this._cluster.setPin(pin, value);
   }
 
   getPinValue(pin) {
@@ -96,7 +134,7 @@ class SharedCluster {
       }
     });
 
-    this._bus.closeSync();
+    return this._bus.close();
   }
 }
 
@@ -128,8 +166,8 @@ async function release(id, cluster) {
     pool.delete(id);
   }
 
-  await cluster._queue;
-  cluster._releaseHardware();
+  await cluster._inputs;
+  await cluster._releaseHardware();
 }
 
 module.exports = { acquire, release };

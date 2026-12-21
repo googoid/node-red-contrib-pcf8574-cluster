@@ -109,6 +109,18 @@ test('writes to one expander keep their order', async () => {
   await Promise.all(nodes.map(n => n.close()));
 });
 
+test('a change is visible at once, before the bus transfer', async () => {
+  const [relay, reader] = [out('1'), create('pin-value', { pin: '1' })];
+  await settle();
+  writeDelays = [30];
+  const write = relay.input({ payload: { value: true } });
+  await reader.input({ payload: {} });
+  assert.strictEqual(reader.sent[0].payload.pin_value, true);
+  assert.strictEqual(chips[32], 0b11111111, 'not transferred yet');
+  await write;
+  await Promise.all([relay.close(), reader.close()]);
+});
+
 test('a message without a value toggles', async () => {
   const node = out('9');
   await node.input({ payload: {} });
