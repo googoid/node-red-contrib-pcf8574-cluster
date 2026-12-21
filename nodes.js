@@ -1,43 +1,32 @@
-const Cluster = require('./cluster');
-
-const instances = {};
+const { acquire, release } = require('./cluster');
 
 module.exports = RED => {
+  function toError(err) {
+    return err instanceof Error ? err : new Error(String(err));
+  }
+
   function ClusterInNode(n) {
     RED.nodes.createNode(this, n);
 
-    let node = this;
-    let clusterConfig = RED.nodes.getNode(n.cluster);
-
-    if (!instances[n.cluster]) {
-      instances[n.cluster] = Cluster(clusterConfig);
-    }
-
-    const cluster = instances[n.cluster];
-
-    cluster
-      .inputPin(n.pin, n.inverted)
-      .then(() => {})
-      .catch(console.error);
+    const node = this;
+    const cluster = acquire(n.cluster, RED.nodes.getNode(n.cluster));
 
     function onClusterInput(msg) {
       if (msg.pin != n.pin) {
-        return false;
+        return;
       }
 
-      let _msg = {
-        payload: msg
-      };
-
-      node.send(_msg);
+      node.send({ payload: msg });
     }
 
     cluster.on('input', onClusterInput);
+    cluster
+      .inputPin(n.pin, n.inverted)
+      .catch(err => node.error(toError(err)));
 
-    node.on('close', () => {
+    node.on('close', done => {
       cluster.removeListener('input', onClusterInput);
-
-      delete instances[n.cluster];
+      release(n.cluster, cluster).then(() => done(), done);
     });
   }
 
@@ -46,36 +35,33 @@ module.exports = RED => {
   function ClusterOutNode(n) {
     RED.nodes.createNode(this, n);
 
-    let node = this;
-    let clusterConfig = RED.nodes.getNode(n.cluster);
-
-    if (!instances[n.cluster]) {
-      instances[n.cluster] = Cluster(clusterConfig);
-    }
-
-    const cluster = instances[n.cluster];
+    const node = this;
+    const cluster = acquire(n.cluster, RED.nodes.getNode(n.cluster));
 
     cluster
       .outputPin(n.pin, n.inverted, n.initialValue)
-      .then(() => {})
-      .catch(console.error);
+      .catch(err => node.error(toError(err)));
 
-    node.on('input', msg => {
-      cluster
-        .setPin(n.pin, msg.payload.value)
-        .then(() => {})
-        .catch(console.error);
+    node.on('input', (msg, send, done) => {
+      // No value means toggle
+      const value =
+        msg.payload === undefined || msg.payload === null
+          ? undefined
+          : msg.payload.value;
+
+      cluster.setPin(n.pin, value).then(
+        () => done(),
+        err => done(toError(err))
+      );
     });
 
+    // Turn off only this node's pin: other nodes may stay deployed
     node.on('close', done => {
       cluster
-        .setAllPins(false)
-        .then(() => {
-          delete instances[n.cluster];
-
-          done();
-        })
-        .catch(console.error);
+        .setPin(n.pin, false)
+        .catch(err => node.error(toError(err)))
+        .then(() => release(n.cluster, cluster))
+        .then(() => done(), done);
     });
   }
 
@@ -84,26 +70,23 @@ module.exports = RED => {
   function PinValueNode(n) {
     RED.nodes.createNode(this, n);
 
-    let node = this;
-    let clusterConfig = RED.nodes.getNode(n.cluster);
+    const node = this;
+    const cluster = acquire(n.cluster, RED.nodes.getNode(n.cluster));
 
-    if (!instances[n.cluster]) {
-      instances[n.cluster] = Cluster(clusterConfig);
-    }
-
-    const cluster = instances[n.cluster];
-
-    node.on('input', msg => {
-      let pinValue = cluster.getPinValue(n.pin);
+    node.on('input', (msg, send, done) => {
+      if (typeof msg.payload !== 'object' || msg.payload === null) {
+        msg.payload = {};
+      }
 
       msg.payload.pin_number = parseInt(n.pin);
-      msg.payload.pin_value = pinValue;
+      msg.payload.pin_value = cluster.getPinValue(n.pin);
 
-      node.send(msg);
+      send(msg);
+      done();
     });
 
-    node.on('close', () => {
-      delete instances[n.cluster];
+    node.on('close', done => {
+      release(n.cluster, cluster).then(() => done(), done);
     });
   }
 
